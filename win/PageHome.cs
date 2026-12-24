@@ -91,7 +91,20 @@ internal static class PageHome
             }
             disk.SelectedIndex = 0;
         }
-        void UpdDisk() { if (disk.SelectedIndex >= 0 && disk.SelectedIndex < disks.Count) { var d = disks[disk.SelectedIndex]; dinfo.Text = $"目标 LBA = {d.Lba}（总扇区 {d.Sectors} - 2），只写末尾 512 字节，不会清空文件"; } else dinfo.Text = "目标 LBA = —（总扇区 — - 2），只写末尾 512 字节，不会清空文件"; }
+        void UpdDisk()
+        {
+            if (disk.SelectedIndex >= 0 && disk.SelectedIndex < disks.Count)
+            {
+                var d = disks[disk.SelectedIndex];
+                string txt;
+                if (UsbDisk.TryGeometry(d.Index, out long dl, out long bs, out long lba, out string gerr))
+                    txt = $"目标 LBA = {lba}（设备 {dl / 512} 个 512B 块，扇区 {bs} 字节），只写末尾 512 字节，不会清空文件";
+                else
+                    txt = $"目标 LBA = {d.Lba}（WMI 总扇区 {d.Sectors} - 2，未能读取设备几何：{gerr}），只写末尾 512 字节，不会清空文件";
+                dinfo.Text = txt;
+            }
+            else dinfo.Text = "目标 LBA = —（总扇区 — - 2），只写末尾 512 字节，不会清空文件";
+        }
         disk.SelectedIndexChanged += (s, e) => UpdDisk();
         dr.Click += (s, e) => { LoadDisks(); UpdDisk(); };
         DiskInfo? SelDisk() => (disk.SelectedIndex >= 0 && disk.SelectedIndex < disks.Count) ? disks[disk.SelectedIndex] : null;
@@ -140,6 +153,7 @@ internal static class PageHome
                 var r = UsbDisk.Write(d.Index, cmd);
                 Log(r.Msg + (r.Ok ? "" : ""));
                 if (r.Ok) MessageBox.Show("制作成功！只写末 512 字节，未清空 U 盘。\n插到车机 USB 口，等 3~5 秒再拔掉。", "Tesla Root SSH");
+                UpdDisk();
             }
             catch (Exception ex) { Log("写盘异常：" + ex.Message); }
             RefreshStatus();
@@ -149,7 +163,7 @@ internal static class PageHome
             var d = SelDisk(); if (d == null) { Log("先选 U 盘"); return; }
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 检查扇区需管理员权限"); return; }
             var r = UsbDisk.Inspect(d.Index);
-            Log($"扇区检查：{r.Msg}（LBA {r.Lba}）");
+            Log($"扇区检查：{r.Msg}（LBA {r.Lba}，扇区 {r.BytesPerSector} 字节）");
             if (r.Sector != null) Log("  前 64 字节：" + BitConverter.ToString(r.Sector, 0, 64).Replace("-", " "));
         };
         bRes.Click += (s, e) =>

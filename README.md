@@ -203,7 +203,7 @@ open app/RootSSH.app
 
 ## 实现细节与已知坑
 
-**U 盘写入位置是 `总扇区数 - 2`，不是最后一个扇区。** Windows 版 `UsbDisk.DiskInfo.Lba => Sectors - 2`，macOS 版 `usbdisk.py` 同理。写错位置车机读不到，且**不会报错**。
+**U 盘写入位置是 `总扇区数 - 2`，不是最后一个扇区。** Windows 版 `UsbDisk.PayloadOffset()` 按 `(设备长度 / 512 - 2) * 512` 算偏移，再对齐到真实扇区边界；macOS 版 `usbdisk.py` 同理。写错位置车机读不到，且**不会报错**。注意界面显示的 LBA 取自 `IOCTL_DISK_GET_LENGTH_INFO`，不是 WMI 的 `Win32_DiskDrive.Size` —— 后者在虚标容量的 U 盘上会和真实值差出几 MB。
 
 **`catalog.tsv` 必须显式按 UTF-8 读。** Windows 上 Python 子进程 stdout 默认是 ANSI(CP936)，中文会变成 `????`。修法：`car_config.py` 开头 `os.name == "nt"` 时对 `sys.stdout/stderr` 调 `reconfigure(encoding="utf-8")`，`Backend.RunPython` 同时设 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`，读文件用 `Encoding.UTF8`。
 
@@ -211,7 +211,7 @@ open app/RootSSH.app
 
 **反向 SSH 的端口转发必须显式放行。** asyncssh 的 `SSHServer.server_requested()` 决定是否接受 `ssh -R`；不实现则车机 `ssh -R` 静默失败、`revwatch` 无限重试。本项目的放行条件是 `listen_host ∈ {127.0.0.1, localhost, ::1}` 且 `listen_port ∈ {2200, 2201}`。
 
-**4K 逻辑扇区盘的隐患。** Windows 版 `UsbDisk.Write()` 往 `\\.\PhysicalDriveN` 写 512 字节，在 4K 扇区盘上会 `ERROR_INVALID_PARAMETER`；macOS 版 `usbdisk.py` 的块写同样要求对齐块大小。实测 U 盘是 512 扇区所以未暴露，换 4K 盘需改成「读整块 → 改尾部 → 写整块」。
+**4K 逻辑扇区盘已处理（Windows 版）。** `UsbDisk.Write()` 先查 `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` 拿真实逻辑扇区大小，再「读整块 → 改尾部 512 字节 → 写整块」，4Kn 盘也能写。写入用 `FILE_FLAG_WRITE_THROUGH`，校验时**关闭句柄重新打开再读**，绕开写缓存。任何失败都会带上 `GetLastError` 的可读说明（写保护 / 4Kn 参数错误 / 设备被占用 / 容量虚标），不再统一报成「回读校验失败」。macOS 版 `usbdisk.py` 的块写同样要求对齐块大小。
 
 **多网卡时建议精确指定 IP。** 自动探测会把 VPN / Parallels / 各类虚拟网卡的私有 IP 都写进触发命令，车机会逐个 `curl`（每个 3 秒超时）。用 `--ips`（mac）或直接在 ①页选网卡（Windows）只写「车机同网段那台 PC 的 IP」，既快又稳。
 
