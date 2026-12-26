@@ -89,6 +89,14 @@ def restore(dev, bak=None):
         return dict(ok=False, msg=str(e))
 
 
+def diagnose(dev):
+    """写盘可行性诊断：设备属性、挂载状态、两条写路径是否可打开。"""
+    try:
+        return dict(ok=True, **usbdisk.diagnose(dev))
+    except Exception as e:
+        return dict(ok=False, msg=str(e))
+
+
 def make_tail(dev, ips, yes):
     if not yes:
         return dict(ok=False, msg='需要 --yes 确认')
@@ -110,6 +118,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--info', action='store_true')
     ap.add_argument('--inspect', metavar='DEV')
+    ap.add_argument('--diag', metavar='DEV')
     ap.add_argument('--restore', metavar='DEV')
     ap.add_argument('--bak')
     ap.add_argument('--device', metavar='DEV')
@@ -125,6 +134,8 @@ def main():
         print(json.dumps(list_disks(), ensure_ascii=False)); return
     if a.inspect:
         print(json.dumps(inspect(a.inspect, a.lba), ensure_ascii=False)); return
+    if a.diag:
+        print(json.dumps(diagnose(a.diag), ensure_ascii=False)); return
     if a.restore:
         print(json.dumps(restore(a.restore, a.bak), ensure_ascii=False)); return
     if a.device:

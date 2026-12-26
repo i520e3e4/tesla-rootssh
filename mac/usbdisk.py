@@ -415,6 +415,60 @@ def read_payload(dev: str):
     return buf[in_sector:in_sector + 512], info, lba
 
 
+def disk_flags(dev: str) -> dict:
+    """从 diskutil info -plist 取可写性与设备类型，用于写盘前预检与失败诊断。"""
+    diskname = _base_disk(dev).replace('rdisk', 'disk')
+    out = _sp.run(['diskutil', 'info', '-plist', '/dev/' + diskname], capture_output=True)
+    try:
+        pl = _plist.loads(out.stdout)
+    except Exception:
+        return {}
+    keep = ('Writable', 'WritableMedia', 'WritableVolume', 'ReadOnlyMedia',
+            'ReadOnlyVolume', 'VirtualOrPhysical', 'RemovableMedia',
+            'Ejectable', 'Internal', 'DeviceBlockSize', 'TotalSize', 'MediaName',
+            'Content', 'TimeMachine', 'OSInternalMedia')
+    return {k: pl[k] for k in keep if k in pl}
+
+
+def open_disk_write(info: dict):
+    """打开整盘设备用于写入。
+    macOS 上 /dev/rdiskN（字符/raw）与 /dev/diskN（块/buffered）是两条独立路径，
+    某些 USB 桥接芯片、虚拟盘、或 4Kn 设备只允许其中一条可写，另一条直接 EPERM/EINVAL。
+    所以两条都试，成功即用。"""
+    errs = []
+    for path in (info['raw'], info['node']):
+        try:
+            f = open(path, 'r+b')
+            return f, path, errs
+        except OSError as e:
+            errs.append('%s -> %s(%s)' % (path, e.strerror or e, e.errno))
+    raise PermissionError('两条写盘路径都被拒绝：' + '；'.join(errs))
+
+
+def diagnose(dev: str) -> dict:
+    """写盘前/失败后的完整诊断：设备属性、挂载状态、两条写路径是否可打开。"""
+    info = disk_info(dev)
+    flags = disk_flags(dev)
+    mounts = _mounted_volumes(_base_disk(dev).replace('rdisk', 'disk'))
+    probes = {}
+    for path in (info['raw'], info['node']):
+        try:
+            f = open(path, 'r+b')
+            f.close()
+            probes[path] = 'ok'
+        except OSError as e:
+            probes[path] = '%s(%s)' % (e.strerror or e, e.errno)
+    return dict(device=info['node'], raw=info['raw'], model=info['model'],
+                total_bytes=info['total_bytes'], bps=info['bps'],
+                sectors=info['sectors'], mounted_volumes=mounts,
+                writable=flags.get('Writable'), writable_media=flags.get('WritableMedia'),
+                read_only_media=flags.get('ReadOnlyMedia'),
+                virtual_or_physical=flags.get('VirtualOrPhysical'),
+                internal=flags.get('Internal'), ejectable=flags.get('Ejectable'),
+                content=flags.get('Content'), time_machine=flags.get('TimeMachine'),
+                write_probe=probes)
+
+
 def write_tail(dev: str, cmd: bytes):
     """只写磁盘 N-2 扇区，保留其余文件；备份原扇区、回读校验、失败自动写回。
     按设备真实扇区大小做「读整块 → 改尾部 512 字节 → 写整块」，4Kn 盘同样可用。
@@ -423,14 +477,31 @@ def write_tail(dev: str, cmd: bytes):
     bps = info['bps'] or 512
     sector_off, in_sector, lba = _payload_offset(info['total_bytes'], bps)
     sec = build_payload_sector(cmd)
-    raw = info['raw']
+
     # 整盘写前必须卸载该盘所有卷，否则 root 也会 EPERM
     um = unmount_volumes(dev)
     if um['after']:
         raise IOError('卸载卷失败，仍有卷处于挂载状态：%s（%s）。请先在访达里推出该 U 盘后重试'
                       % (', '.join(um['after']), um['msg'][:200]))
+
+    # 卷卸载后仍可能被内核拒绝：先用 diskutil 的可写性字段给出确定原因
+    flags = disk_flags(dev)
+    if flags.get('ReadOnlyMedia') is True or flags.get('WritableMedia') is False:
+        raise PermissionError('该盘被系统标记为只读（WritableMedia=%s, ReadOnlyMedia=%s）。'
+                              '常见于 SD 卡物理写保护开关打开、或读卡器锁死，换一个 U 盘即可'
+                              % (flags.get('WritableMedia'), flags.get('ReadOnlyMedia')))
+
     try:
-        with open(raw, 'r+b') as f:
+        f, used, _ = open_disk_write(info)
+    except PermissionError as e:
+        d = diagnose(dev)
+        raise PermissionError('卷已卸载，但内核仍拒绝打开整盘设备。%s。设备类型=%s，'
+                              '可写=%s/%s，只读介质=%s。请把这条消息连同下面的诊断一起反馈：%s'
+                              % (str(e), d.get('virtual_or_physical'), d.get('writable'),
+                                 d.get('writable_media'), d.get('read_only_media'), d))
+
+    try:
+        with f:
             f.seek(sector_off)
             orig = f.read(bps)
             if len(orig) != bps:
@@ -441,21 +512,20 @@ def write_tail(dev: str, cmd: bytes):
             buf[in_sector:in_sector + 512] = sec
             f.seek(sector_off); f.write(bytes(buf)); f.flush(); os.fsync(f.fileno())
     except PermissionError as e:
-        raise PermissionError('写 %s 被内核拒绝（%s）。卷已卸载=%s。'
-                              '常见原因：磁盘只读、SIP 限制、或该盘是 Time Machine 盘'
-                              % (raw, e.strerror or e, '是' if not um['after'] else '否'))
+        raise PermissionError('写 %s 时被内核拒绝（%s）。卷已卸载=是，已换路径=%s。'
+                              % (used, e.strerror or e, used))
     # 关掉句柄重新打开再读，绕开页缓存
-    with open(raw, 'rb') as f:
+    with open(used, 'rb') as f:
         f.seek(sector_off)
         back = f.read(bps)
     back_payload = back[in_sector:in_sector + 512]
     if back_payload != sec:
         diff = next((i for i in range(512) if back_payload[i] != sec[i]), -1)
-        with open(raw, 'r+b') as f:
+        with open(used, 'r+b') as f:
             f.seek(sector_off); f.write(orig); f.flush(); os.fsync(f.fileno())
         raise IOError('回读校验失败：第 %d 字节不一致（读出 0x%02x，应为 0x%02x），已写回原扇区'
                       % (diff, back_payload[diff] if diff >= 0 else 0, sec[diff] if diff >= 0 else 0))
-    return dict(info=info, lba=lba, backup=bname, unmounted=um['before'])
+    return dict(info=info, lba=lba, backup=bname, unmounted=um['before'], path=used)
 
 
 def restore_sector(dev: str, data: bytes):
