@@ -124,6 +124,13 @@ final class Backend: ObservableObject {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    /// AppleScript 的字符串字面量必须用双引号，且内部反斜杠与双引号要转义。
+    /// 直接把 shell 的单引号形式塞进 `do shell script ...` 会报 -2741 语法错误。
+    nonisolated static func osaq(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\")
+                  .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
     func pyScript(_ name: String, _ args: [String] = []) async -> (Int32, String) {
         let a = args.map(Backend.q).joined(separator: " ")
         let cmd = "cd \(Backend.q(Paths.scriptsDir)) && \(Paths.python) \(Backend.q(name)) \(a)"
@@ -211,7 +218,7 @@ extension Backend {
         usbMsg = "② 只写末 512 字节到 \(selectedDisk)，请输入系统密码…"
         let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --device \(Backend.q(selectedDisk)) --ips \(Backend.q(ip)) --yes"
         let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.q(script)) with administrator privileges"
+        let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
         let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
         busy = false
         if o.contains("-128") { usbMsg = "已取消写入。"; return }
@@ -226,7 +233,7 @@ extension Backend {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
         let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --inspect \(Backend.q(selectedDisk))"
         let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.q(script)) with administrator privileges"
+        let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
         let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
         usbMsg = "扇区检查：\n" + o
     }
@@ -235,7 +242,7 @@ extension Backend {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
         let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(selectedDisk))"
         let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.q(script)) with administrator privileges"
+        let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
         let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
         usbMsg = "恢复原扇区：\n" + o
     }
@@ -511,7 +518,7 @@ struct HomeView: View {
                             }.labelsHidden()
                             Button("刷新 U 盘") { Task { await backend.refreshDisks() } }
                         }
-                        Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（总扇区 \(curDisk?.sectors.map(String.init) ?? "—") - 2），只写末尾 512 字节，不会清空文件")
+                        Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（总扇区 \(curDisk?.sectors.map(String.init) ?? "—") - 2，扇区 \(curDisk?.bps.map(String.init) ?? "512") 字节），只写末尾 512 字节，不会清空文件")
                             .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                         HStack(spacing: 10) {
                             Button("扇区检查") { Task { await backend.inspectDisk() } }

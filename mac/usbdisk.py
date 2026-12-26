@@ -367,36 +367,75 @@ def backup_root() -> str:
     return d
 
 
-def read_sector(dev: str, lba: int) -> bytes:
+def _payload_offset(total_bytes: int, bps: int):
+    """载荷落点：沿用「总扇区(512) - 2」语义，再对齐到设备真实扇区边界。
+    返回 (扇区偏移字节, 扇区内偏移, LBA)。"""
+    off = (total_bytes // 512 - 2) * 512
+    sector_off = off // bps * bps
+    return sector_off, off - sector_off, sector_off // bps
+
+
+def read_payload(dev: str):
+    """读载荷所在的整个扇区，返回 (512 字节载荷区, 设备信息, LBA)。"""
     info = disk_info(dev)
+    bps = info['bps'] or 512
+    sector_off, in_sector, lba = _payload_offset(info['total_bytes'], bps)
     with open(info['raw'], 'rb') as f:
-        f.seek(lba * 512)
-        return f.read(512)
+        f.seek(sector_off)
+        buf = f.read(bps)
+    if len(buf) != bps:
+        raise IOError('读扇区失败（只读到 %d / %d 字节）' % (len(buf), bps))
+    return buf[in_sector:in_sector + 512], info, lba
 
 
 def write_tail(dev: str, cmd: bytes):
-    """只写磁盘 N-2 扇区，保留其余文件；备份原扇区、回读校验、失败自动写回。"""
+    """只写磁盘 N-2 扇区，保留其余文件；备份原扇区、回读校验、失败自动写回。
+    按设备真实扇区大小做「读整块 → 改尾部 512 字节 → 写整块」，4Kn 盘同样可用。"""
     info = disk_info(dev)
-    N = info['sectors']; lba = N - 2
+    bps = info['bps'] or 512
+    sector_off, in_sector, lba = _payload_offset(info['total_bytes'], bps)
     sec = build_payload_sector(cmd)
     raw = info['raw']
     with open(raw, 'r+b') as f:
-        f.seek(lba * 512); orig = f.read(512)
+        f.seek(sector_off)
+        orig = f.read(bps)
+        if len(orig) != bps:
+            raise IOError('读原扇区失败（只读到 %d / %d 字节）' % (len(orig), bps))
         bname = '%s_LBA%d_%s.bak' % (info['node'].split('/')[-1], lba, time.strftime('%Y%m%d_%H%M%S'))
         open(os.path.join(backup_root(), bname), 'wb').write(orig)
-        f.seek(lba * 512); f.write(sec); f.flush(); os.fsync(f.fileno())
-        f.seek(lba * 512); back = f.read(512)
-        if back != sec:
-            f.seek(lba * 512); f.write(orig); f.flush(); os.fsync(f.fileno())
-            raise IOError('回读校验失败，已自动写回原扇区')
+        buf = bytearray(orig)
+        buf[in_sector:in_sector + 512] = sec
+        f.seek(sector_off); f.write(bytes(buf)); f.flush(); os.fsync(f.fileno())
+    # 关掉句柄重新打开再读，绕开页缓存
+    with open(raw, 'rb') as f:
+        f.seek(sector_off)
+        back = f.read(bps)
+    back_payload = back[in_sector:in_sector + 512]
+    if back_payload != sec:
+        diff = next((i for i in range(512) if back_payload[i] != sec[i]), -1)
+        with open(raw, 'r+b') as f:
+            f.seek(sector_off); f.write(orig); f.flush(); os.fsync(f.fileno())
+        raise IOError('回读校验失败：第 %d 字节不一致（读出 0x%02x，应为 0x%02x），已写回原扇区'
+                      % (diff, back_payload[diff] if diff >= 0 else 0, sec[diff] if diff >= 0 else 0))
     return dict(info=info, lba=lba, backup=bname)
 
 
 def restore_sector(dev: str, data: bytes):
-    info = disk_info(dev); lba = info['sectors'] - 2
-    with open(info['raw'], 'r+b') as f:
-        f.seek(lba * 512); f.write(data); f.flush(); os.fsync(f.fileno())
-        f.seek(lba * 512); back = f.read(512)
-    if back != data:
+    info = disk_info(dev)
+    bps = info['bps'] or 512
+    sector_off, in_sector, lba = _payload_offset(info['total_bytes'], bps)
+    raw = info['raw']
+    with open(raw, 'r+b') as f:
+        f.seek(sector_off)
+        buf = bytearray(f.read(bps))
+        if len(data) == bps:                     # 整扇区备份
+            buf = bytearray(data)
+        else:                                     # 旧版 512 字节备份
+            buf[in_sector:in_sector + 512] = data[:512]
+        f.seek(sector_off); f.write(bytes(buf)); f.flush(); os.fsync(f.fileno())
+    with open(raw, 'rb') as f:
+        f.seek(sector_off)
+        back = f.read(bps)
+    if back[in_sector:in_sector + 512] != bytes(buf[in_sector:in_sector + 512]):
         raise IOError('恢复回读校验失败')
     return lba
