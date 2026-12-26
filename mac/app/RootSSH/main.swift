@@ -232,9 +232,11 @@ extension Backend {
         usbMsg = "① 准备后台服务…"
         await startServices(silent: true)
         usbMsg = "② 只写末 512 字节到 \(selectedDisk)，请输入系统密码…"
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --device \(Backend.q(selectedDisk)) --ips \(Backend.q(ip)) --yes"
-        let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
+        // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
+        // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
+        let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
+        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(selectedDisk)) \(Backend.q(ip))"
+        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
         let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
         busy = false
         if o.contains("-128") { usbMsg = "已取消写入。"; return }
@@ -998,6 +1000,64 @@ struct AIView: View {
 // MARK: - App
 @main
 struct RootSSHApp: App {
+    init() {
+        // 隐藏子命令：以 RootSSH.app 自身身份写盘（TCC 归属才会是本 App）。
+        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--no-root-check]
+        let a = CommandLine.arguments
+        if a.count >= 3, a[1] == "--write-tail" {
+            let ips = a.count >= 4 ? a[3] : ""
+            print(DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips)))
+            exit(0)
+        }
+        if a.count >= 2, a[1] == "--write-probe" {
+            // 只探测能否以写方式打开整盘设备，不写入任何字节；顺带报告签名身份
+            let dev = a.count >= 3 ? a[2] : ""
+            let r = DiskWriter.openRW(dev)
+            let s = DiskWriter.signatureInfo()
+            let euid = geteuid()
+            var hint = ""
+            if r.fd == nil {
+                if euid == 0 {
+                    hint = "已是 root 仍被拒 → 本 App 的完全磁盘访问授权无效或未生效。"
+                         + "ad-hoc 签名每次重新构建 CDHash 都会变，旧授权条目会显示勾选但匹配不上。"
+                         + "请先在「完全磁盘访问」里删掉所有 RootSSH 条目，重新添加当前 App，然后彻底退出重开。"
+                } else {
+                    hint = "当前不是 root（euid=\(euid)）。整盘设备对非 root 一律 EPERM，请用管理员权限运行。"
+                }
+            }
+            let exe = DiskWriter.esc(Bundle.main.executablePath ?? "")
+            let cd = DiskWriter.esc(s.cdhash)
+            let bid = DiskWriter.esc(s.id)
+            let pp = DiskWriter.esc(r.path)
+            let er = DiskWriter.esc(r.errs.joined(separator: "；"))
+            let ht = DiskWriter.esc(hint)
+            let okv = (r.fd != nil)
+            let isroot = (euid == 0)
+            var j = "{"
+            j += "\"euid\": \(euid), "
+            j += "\"is_root\": \(isroot), "
+            j += "\"exe\": \"\(exe)\", "
+            j += "\"cdhash\": \"\(cd)\", "
+            j += "\"adhoc\": \(s.adhoc), "
+            j += "\"bundle_id\": \"\(bid)\", "
+            j += "\"ok\": \(okv), "
+            j += "\"path\": \"\(pp)\", "
+            j += "\"errs\": \"\(er)\", "
+            j += "\"hint\": \"\(ht)\"}"
+            print(j)
+            if let f = r.fd { close(f) }
+            exit(0)
+        }
+    }
+
+    /// 与 make_usb.py 的 trigger_cmd 完全一致
+    static func triggerCmd(_ ips: String) -> String {
+        let list = ips.split(separator: " ").joined(separator: " ")
+        return "/bin/sh -c 'for H in \(list); do "
+             + "curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:8000/fixip.sh && break; "
+             + "done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'"
+    }
+
     var body: some Scene {
         WindowGroup { ContentView() }
             .defaultSize(width: 1220, height: 800)
