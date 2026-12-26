@@ -18,6 +18,7 @@ import sys
 import os
 import json
 import glob
+import time
 
 import usbdisk
 from netinfo import pc_ips
@@ -97,19 +98,36 @@ def diagnose(dev):
         return dict(ok=False, msg=str(e))
 
 
+def _write_diag_log(dev, exc):
+    """把完整诊断落到日志，避免 GUI 截断后看不到关键字段。
+    写在与脚本同目录，root 与普通用户都可达，也方便 tail 查看。"""
+    try:
+        d = diagnose(dev)
+        d['error'] = str(exc)
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         'usb_diag_%s_%s.log'
+                         % (str(dev).split('/')[-1], time.strftime('%Y%m%d_%H%M%S')))
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        return p
+    except Exception:
+        return ''
+
+
 def make_tail(dev, ips, yes):
     if not yes:
         return dict(ok=False, msg='需要 --yes 确认')
     if not ips:
         return dict(ok=False, msg='没有候选 IP')
-    sec = usbdisk.build_payload_sector(trigger_cmd(ips).encode())
     try:
         r = usbdisk.write_tail(dev, trigger_cmd(ips).encode())
         return dict(ok=True, lba=r['lba'], backup=r['backup'],
                     model=r['info']['model'], sectors=r['info']['sectors'],
                     unmounted=r.get('unmounted') or [])
     except PermissionError as e:
-        return dict(ok=False, msg='写盘被内核拒绝：%s' % (str(e) or '权限不足'))
+        log = _write_diag_log(dev, e)
+        return dict(ok=False, msg=str(e) or '权限不足',
+                    diag_log=log, euid=os.geteuid())
     except Exception as e:
         return dict(ok=False, msg=str(e))
 

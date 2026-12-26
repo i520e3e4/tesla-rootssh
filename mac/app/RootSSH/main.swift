@@ -131,6 +131,22 @@ final class Backend: ObservableObject {
                   .replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
+    /// 把 make_usb.py 的 JSON 结果转成用户能直接看懂的提示。
+    /// 关键：不要把整段 JSON 塞进界面（会被截断，恰好丢掉最有用的字段）。
+    nonisolated static func friendly(_ o: String) -> String {
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            return String(o.suffix(300))
+        }
+        let msg = (j["msg"] as? String) ?? ""
+        let log = (j["diag_log"] as? String) ?? ""
+        var out = msg.isEmpty ? "写盘失败（未返回原因）" : msg
+        if let euid = j["euid"] as? Int { out += "\n（进程 euid=\(euid)）" }
+        if !log.isEmpty { out += "\n诊断日志：\(log)" }
+        return out
+    }
+
     func pyScript(_ name: String, _ args: [String] = []) async -> (Int32, String) {
         let a = args.map(Backend.q).joined(separator: " ")
         let cmd = "cd \(Backend.q(Paths.scriptsDir)) && \(Paths.python) \(Backend.q(name)) \(a)"
@@ -225,7 +241,7 @@ extension Backend {
         if rc == 0 && o.contains("\"ok\": true") {
             usbMsg = "✅ 制作成功：只写末 512 字节，未清空 U 盘。插到车机 USB 口，等 3~5 秒再拔掉。"
         } else {
-            usbMsg = "❌ 制作失败：\n\(o.suffix(300))"
+            usbMsg = "❌ 制作失败：\n\(friendly(o))"
         }
     }
 

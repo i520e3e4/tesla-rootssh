@@ -445,20 +445,37 @@ def open_disk_write(info: dict):
     raise PermissionError('两条写盘路径都被拒绝：' + '；'.join(errs))
 
 
+def tcc_hint(euid: int, errs: dict) -> str:
+    """EPERM(1) 在 macOS 上有两种成因，euid 是决定性判据：
+    非 root 打开整盘设备本就返回 EPERM（不是 EACCES），root 则不该被拒。
+    所以 euid=0 仍 EPERM，只能是 TCC（完全磁盘访问）在内核层拦截。"""
+    if all(v == 'ok' for v in errs.values()):
+        return ''
+    if euid != 0:
+        return ('当前进程 euid=%d，不是 root。整盘设备写打开对非 root 一律返回 '
+                'EPERM(1)，请确认提权（输入管理员密码）这一步真的执行了' % euid)
+    return ('当前进程 euid=0（已是 root）却仍被 EPERM 拒绝，说明是 macOS 的 TCC 策略拦截，'
+            'root 不能绕过。解决：系统设置 → 隐私与安全性 → 完全磁盘访问，'
+            '添加 RootSSH.app 并勾选，然后完全退出 App 重开')
+
+
 def diagnose(dev: str) -> dict:
-    """写盘前/失败后的完整诊断：设备属性、挂载状态、两条写路径是否可打开。"""
+    """写盘前/失败后的完整诊断：euid、设备属性、挂载状态、两条写路径的写探针。"""
     info = disk_info(dev)
     flags = disk_flags(dev)
     mounts = _mounted_volumes(_base_disk(dev).replace('rdisk', 'disk'))
+    euid = os.geteuid()
     probes = {}
     for path in (info['raw'], info['node']):
         try:
-            f = open(path, 'r+b')
-            f.close()
+            fd = os.open(path, os.O_RDWR)
+            os.close(fd)
             probes[path] = 'ok'
         except OSError as e:
             probes[path] = '%s(%s)' % (e.strerror or e, e.errno)
-    return dict(device=info['node'], raw=info['raw'], model=info['model'],
+    return dict(euid=euid, is_root=(euid == 0),
+                tcc_hint=tcc_hint(euid, probes),
+                device=info['node'], raw=info['raw'], model=info['model'],
                 total_bytes=info['total_bytes'], bps=info['bps'],
                 sectors=info['sectors'], mounted_volumes=mounts,
                 writable=flags.get('Writable'), writable_media=flags.get('WritableMedia'),
@@ -493,12 +510,9 @@ def write_tail(dev: str, cmd: bytes):
 
     try:
         f, used, _ = open_disk_write(info)
-    except PermissionError as e:
+    except PermissionError:
         d = diagnose(dev)
-        raise PermissionError('卷已卸载，但内核仍拒绝打开整盘设备。%s。设备类型=%s，'
-                              '可写=%s/%s，只读介质=%s。请把这条消息连同下面的诊断一起反馈：%s'
-                              % (str(e), d.get('virtual_or_physical'), d.get('writable'),
-                                 d.get('writable_media'), d.get('read_only_media'), d))
+        raise PermissionError(d.get('tcc_hint') or '两条写盘路径都被内核拒绝（见诊断日志）')
 
     try:
         with f:
