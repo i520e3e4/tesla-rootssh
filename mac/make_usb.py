@@ -80,8 +80,13 @@ def restore(dev, bak=None):
     if not path or not os.path.exists(path):
         return dict(ok=False, msg='没有找到该盘的扇区备份')
     data = open(path, 'rb').read()
-    lba = usbdisk.restore_sector(dev, data)
-    return dict(ok=True, lba=lba, backup=path)
+    try:
+        lba = usbdisk.restore_sector(dev, data)
+        return dict(ok=True, lba=lba, backup=path)
+    except PermissionError as e:
+        return dict(ok=False, msg='写盘被内核拒绝：%s' % (str(e) or '权限不足'))
+    except Exception as e:
+        return dict(ok=False, msg=str(e))
 
 
 def make_tail(dev, ips, yes):
@@ -93,9 +98,10 @@ def make_tail(dev, ips, yes):
     try:
         r = usbdisk.write_tail(dev, trigger_cmd(ips).encode())
         return dict(ok=True, lba=r['lba'], backup=r['backup'],
-                    model=r['info']['model'], sectors=r['info']['sectors'])
-    except PermissionError:
-        return dict(ok=False, msg='需要管理员权限写盘')
+                    model=r['info']['model'], sectors=r['info']['sectors'],
+                    unmounted=r.get('unmounted') or [])
+    except PermissionError as e:
+        return dict(ok=False, msg='写盘被内核拒绝：%s' % (str(e) or '权限不足'))
     except Exception as e:
         return dict(ok=False, msg=str(e))
 
