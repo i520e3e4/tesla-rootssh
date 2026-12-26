@@ -241,7 +241,7 @@ extension Backend {
         if rc == 0 && o.contains("\"ok\": true") {
             usbMsg = "✅ 制作成功：只写末 512 字节，未清空 U 盘。插到车机 USB 口，等 3~5 秒再拔掉。"
         } else {
-            usbMsg = "❌ 制作失败：\n\(friendly(o))"
+            usbMsg = "❌ 制作失败：\n\(Backend.friendly(o))"
         }
     }
 
